@@ -1,0 +1,277 @@
+name: TWRP - Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_repo_url:
+        description: 'TWRP manifest repo url'
+        required: true
+        default: 'https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git'
+        type: choice
+        options:
+          - https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git
+          - https://github.com/minimal-manifest-twrp/platform_manifest_twrp_omni.git
+      manifest_branch_preset:
+        description: 'manifest branch preset'
+        required: true
+        default: 'twrp-12.1'
+        type: choice
+        options:
+          - twrp-14.1
+          - twrp-14
+          - twrp-12.1
+          - twrp-11
+          - twrp-10.0-deprecated
+          - twrp-9.0
+          - custom
+      manifest_branch_custom:
+        description: 'custom manifest branch (only when preset=custom)'
+        required: false
+        default: ''
+      device_tree_repo_url:
+        description: 'device tree repo url'
+        required: true
+        default: 'https://github.com/jzx7758521/device_coolpad_CP3NV1'
+        type: string
+      device_tree_branch:
+        description: 'device tree branch'
+        required: true
+        default: 'main'
+        type: string
+      device_tree_path:
+        description: 'device tree path in source tree'
+        required: true
+        default: 'device/coolpad/CP3NV1'
+        type: string
+      lunch_target:
+        description: 'lunch target'
+        required: true
+        default: 'twrp_CP3NV1-eng'
+        type: string
+      build_target:
+        description: 'image to build (pick one)'
+        required: true
+        default: 'vendor_boot'
+        type: choice
+        options:
+          - recovery
+          - vendor_boot
+          - boot
+      upload_zip:
+        description: 'upload flashable zip as artifact'
+        required: true
+        default: true
+        type: boolean
+      upload_release:
+        description: 'upload outputs to GitHub Release'
+        required: true
+        default: true
+        type: boolean
+      apply_sprd_drm_patch:
+        description: 'apply Unisoc DRM display fix patch'
+        required: true
+        default: false
+        type: boolean
+      apply_himax_touch_patch:
+        description: 'apply Himax touch fix patch'
+        required: true
+        default: false
+        type: boolean
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    permissions:
+      contents: write
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: prepare build env
+        run: |
+          sudo apt update
+          sudo apt install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev \
+            gcc-multilib g++-multilib libc6-dev-i386 libncurses5 lib32ncurses5-dev x11proto-core-dev \
+            libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc unzip fontconfig \
+            python3 python3-pip repo
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "actions@github.com"
+
+      - name: free disk space
+        uses: rokibhasansagar/slimhub_actions@main
+
+      - name: resolve manifest branch
+        id: manifest_branch
+        run: |
+          if [[ "${{ github.event.inputs.manifest_branch_preset }}" == "custom" ]]; then
+            BRANCH="${{ github.event.inputs.manifest_branch_custom }}"
+            if [[ -z "$BRANCH" ]]; then
+              echo "custom preset selected but branch empty"
+              exit 1
+            fi
+          else
+            BRANCH="${{ github.event.inputs.manifest_branch_preset }}"
+          fi
+          echo "branch=$BRANCH" >> $GITHUB_OUTPUT
+          echo "manifest branch: $BRANCH"
+
+      - name: repo init
+        run: |
+          mkdir -p twrp
+          cd twrp
+          repo init -u "${{ github.event.inputs.manifest_repo_url }}" \
+            -b "${{ steps.manifest_branch.outputs.branch }}" --depth=1
+
+      - name: add local manifest for device tree
+        run: |
+          cd twrp
+          mkdir -p .repo/local_manifests
+          DEVICE_TREE_URL="${{ github.event.inputs.device_tree_repo_url }}"
+          DEVICE_TREE_URL="${DEVICE_TREE_URL%.git}"
+          DEVICE_TREE_PATH="${{ github.event.inputs.device_tree_path }}"
+          DEVICE_TREE_BRANCH="${{ github.event.inputs.device_tree_branch }}"
+          if [[ $DEVICE_TREE_URL =~ ^(https?://[^/]+)/(.*)$ ]]; then
+            FETCH="${BASH_REMATCH[1]}"
+            NAME="${BASH_REMATCH[2]}"
+          elif [[ $DEVICE_TREE_URL =~ ^(git@[^:]+):(.*)$ ]]; then
+            FETCH="${BASH_REMATCH[1]}:"
+            NAME="${BASH_REMATCH[2]}"
+          else
+            echo "unsupported url: $DEVICE_TREE_URL"
+            exit 1
+          fi
+          cat > .repo/local_manifests/custom_device.xml << EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <remote name="custom" fetch="$FETCH" />
+            <project path="$DEVICE_TREE_PATH" name="$NAME" remote="custom" revision="$DEVICE_TREE_BRANCH" />
+          </manifest>
+          EOF
+          echo local manifest ready
+
+      - name: repo sync
+        run: |
+          cd twrp
+          repo sync --force-sync --no-tags --no-clone-bundle -j$(nproc)
+
+      - name: prepare dtb
+        run: |
+          cd twrp/${{ github.event.inputs.device_tree_path }}
+          mkdir -p prebuilt
+          if [ ! -s prebuilt/dtb.dtb ]; then
+            curl -fsSL "https://aka.doubaocdn.com/s/swaGxlLVoU" -o /tmp/dtb.img.gz
+            python3 -c "import gzip;open('prebuilt/dtb.dtb','wb').write(gzip.decompress(open('/tmp/dtb.img.gz','rb').read()))"
+          fi
+          ls -l prebuilt/ || true
+          python3 -c "d=open('prebuilt/dtb.dtb','rb').read(); print('dtb size', len(d), 'magic', d[:4].hex())"
+
+      - name: apply ums DRM patch
+        if: github.event.inputs.apply_sprd_drm_patch == 'true'
+        run: |
+          git clone https://github.com/rtyutechstudio/unisoc-twrp-sourcecode_patch.git /tmp/sprd_patch
+          TARGET_FILE="twrp/bootable/recovery/minuitwrp/graphics_drm.cpp"
+          if [ -f "$TARGET_FILE" ]; then
+            rm -f "$TARGET_FILE"
+          fi
+          cp /tmp/sprd_patch/graphics_drm.cpp.sprd_legacy_kms_fixed "$TARGET_FILE"
+          echo drm patch applied
+
+      - name: apply himax touch patch
+        if: github.event.inputs.apply_himax_touch_patch == 'true'
+        run: |
+          git clone https://github.com/rtyutechstudio/himax_twrp_sourcecode-patch.git /tmp/himax_patch
+          TARGET_FILE="twrp/bootable/recovery/minuitwrp/events.cpp"
+          if [ -f "$TARGET_FILE" ]; then
+            cp "$TARGET_FILE" "$TARGET_FILE.bak"
+          fi
+          cp /tmp/himax_patch/events.cpp "$TARGET_FILE"
+          echo himax patch applied
+
+      - name: build recovery image
+        if: github.event.inputs.build_target == 'recovery'
+        run: |
+          cd twrp
+          source build/envsetup.sh
+          lunch ${{ github.event.inputs.lunch_target }}
+          export USE_CCACHE=0
+          mka recoveryimage ALLOW_MISSING_DEPENDENCIES=true
+
+      - name: build vendor_boot image
+        if: github.event.inputs.build_target == 'vendor_boot'
+        run: |
+          cd twrp
+          source build/envsetup.sh
+          lunch ${{ github.event.inputs.lunch_target }}
+          export USE_CCACHE=0
+          mka vendorbootimage ALLOW_MISSING_DEPENDENCIES=true
+
+      - name: build boot image
+        if: github.event.inputs.build_target == 'boot'
+        run: |
+          cd twrp
+          source build/envsetup.sh
+          lunch ${{ github.event.inputs.lunch_target }}
+          export USE_CCACHE=0
+          mka bootimage ALLOW_MISSING_DEPENDENCIES=true
+
+      - name: upload recovery artifact
+        if: github.event.inputs.build_target == 'recovery'
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-recovery-${{ github.run_id }}
+          path: twrp/out/target/product/*/recovery.img
+          if-no-files-found: error
+
+      - name: upload vendor_boot artifact
+        if: github.event.inputs.build_target == 'vendor_boot'
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-vendor_boot-${{ github.run_id }}
+          path: twrp/out/target/product/*/vendor_boot.img
+          if-no-files-found: error
+
+      - name: upload boot artifact
+        if: github.event.inputs.build_target == 'boot'
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-boot-${{ github.run_id }}
+          path: twrp/out/target/product/*/boot.img
+          if-no-files-found: error
+
+      - name: upload zip artifact
+        if: github.event.inputs.upload_zip == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-flashable-${{ github.run_id }}
+          path: twrp/out/target/product/*/*.zip
+          if-no-files-found: warn
+
+      - name: prepare release assets
+        if: github.event.inputs.upload_release == 'true'
+        run: |
+          mkdir -p release_assets
+          cp twrp/out/target/product/*/vendor_boot.img release_assets/ 2>/dev/null || true
+          cp twrp/out/target/product/*/recovery.img release_assets/ 2>/dev/null || true
+          cp twrp/out/target/product/*/boot.img release_assets/ 2>/dev/null || true
+          if [ "${{ github.event.inputs.upload_zip }}" == "true" ]; then
+            cp twrp/out/target/product/*/*.zip release_assets/ 2>/dev/null || true
+          fi
+          ls -la release_assets/ || true
+
+      - name: create release
+        if: github.event.inputs.upload_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: twrp-build-${{ github.run_id }}
+          name: "TWRP Build ${{ github.run_id }}"
+          body: |
+            Unofficial TWRP for Coolpad CP3NV1 (Unisoc UMS9620 / T760)
+            target: ${{ github.event.inputs.build_target }}
+            device tree: ${{ github.event.inputs.device_tree_repo_url }} (${{ github.event.inputs.device_tree_branch }})
+            run: ${{ github.run_id }}
+          draft: false
+          prerelease: true
+          files: release_assets/*
+          fail_on_unmatched_files: false
